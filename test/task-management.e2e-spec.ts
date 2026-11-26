@@ -1,8 +1,20 @@
 import { INestApplication } from '@nestjs/common';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import request from 'supertest';
 import { App } from 'supertest/types';
 import { RoleName } from '../src/database/enums';
+import {
+  localPathFor,
+  uploadRoot,
+} from '../src/task-management/attachments/attachment-storage';
 import { createTestApp, grantRoles, resetTestDatabase } from './helpers/e2e';
+
+const PNG = Buffer.from([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+]);
+const PDF = Buffer.from('%PDF-1.7\n%e2e\n');
 
 /**
  * End-to-end flow over every Task Management resource against a real
@@ -692,6 +704,270 @@ describe('Task Management (e2e)', () => {
     });
   });
 
+  describe('attachment uploads', () => {
+    const attachments = () => `${base}/tasks/${task}/attachments`;
+    let uploaded: { id: number; fileUrl: string; fileName: string }[];
+
+    it('uploads several files, stored under the task folder', async () => {
+      const res = await api()
+        .post(`${attachments()}/upload`)
+        .attach('files', PNG, {
+          filename: 'screen.png',
+          contentType: 'image/png',
+        })
+        .attach('files', PDF, {
+          filename: 'Báo cáo.pdf',
+          contentType: 'application/octet-stream',
+        })
+        .expect(201);
+      uploaded = res.body;
+      expect(res.body).toHaveLength(2);
+      expect(res.body[0]).toMatchObject({
+        fileName: 'screen.png',
+        mimeType: 'image/png',
+        fileSize: PNG.length,
+        uploadedBy: owner,
+        fileUrl: `/uploads/task-management/tasks/${task}/attachments/screen.png`,
+      });
+      // UTF-8 name kept, MIME type normalised from the extension.
+      expect(res.body[1]).toMatchObject({
+        fileName: 'Báo cáo.pdf',
+        mimeType: 'application/pdf',
+      });
+      for (const a of uploaded) {
+        expect(existsSync(localPathFor(a.fileUrl)!)).toBe(true);
+      }
+    });
+
+    it('renames on a name clash instead of overwriting', async () => {
+      const res = await api()
+        .post(`${attachments()}/upload`)
+        .attach('files', PNG, {
+          filename: 'screen.png',
+          contentType: 'image/png',
+        })
+        .expect(201);
+      expect(res.body[0].fileName).toBe('screen (1).png');
+      uploaded.push(res.body[0]);
+    });
+
+    it('rejects disallowed types, spoofed content, oversize and empty uploads', async () => {
+      await api()
+        .post(`${attachments()}/upload`)
+        .attach('files', Buffer.from('MZ'), { filename: 'run.exe' })
+        .expect(400);
+      await api()
+        .post(`${attachments()}/upload`)
+        .attach('files', Buffer.from('<svg/>'), {
+          filename: 'x.svg',
+          contentType: 'image/svg+xml',
+        })
+        .expect(400);
+      // Allowed extension, but the bytes are not a PNG.
+      await api()
+        .post(`${attachments()}/upload`)
+        .attach('files', Buffer.from('<script>alert(1)</script>'), {
+          filename: 'fake.png',
+          contentType: 'image/png',
+        })
+        .expect(400)
+        .expect(({ body }) => expect(body.message).toMatch(/does not match/));
+      await api()
+        .post(`${attachments()}/upload`)
+        .attach('files', Buffer.concat([PDF, Buffer.alloc(10 * 1024 * 1024)]), {
+          filename: 'big.pdf',
+          contentType: 'application/pdf',
+        })
+        .expect(413);
+      await api().post(`${attachments()}/upload`).expect(400);
+      await api()
+        .get(attachments())
+        .expect(200)
+        .expect(({ body }) => expect(body).toHaveLength(4)); // 1 registered + 3 uploaded
+    });
+
+    it('downloads a stored file (attachment / inline)', async () => {
+      const pdf = uploaded[1];
+      const res = await api()
+        .get(`${attachments()}/${pdf.id}/download`)
+        .buffer(true)
+        .parse((r, cb) => {
+          const chunks: Buffer[] = [];
+          r.on('data', (c: Buffer) => chunks.push(c));
+          r.on('end', () => cb(null, Buffer.concat(chunks)));
+        })
+        .expect(200)
+        .expect('Content-Type', /application\/pdf/);
+      expect(Buffer.compare(res.body as Buffer, PDF)).toBe(0);
+      expect(res.headers['content-disposition']).toMatch(/^attachment;/);
+      expect(res.headers['content-disposition']).toContain(
+        `filename*=UTF-8''${encodeURIComponent('Báo cáo.pdf')}`,
+      );
+      await api()
+        .get(`${attachments()}/${uploaded[0].id}/download?inline=true`)
+        .expect(200)
+        .expect('Content-Disposition', /^inline;/);
+      // Externally registered attachment has nothing to download.
+      await api().get(`${attachments()}/${attachment}/download`).expect(404);
+      await anonymous().get(`${attachments()}/${pdf.id}/download`).expect(401);
+    });
+
+    it('deletes the file from disk together with the attachment', async () => {
+      const clash = uploaded.pop()!;
+      await api().delete(`${attachments()}/${clash.id}`).expect(204);
+      expect(existsSync(localPathFor(clash.fileUrl)!)).toBe(false);
+    });
+  });
+
+  describe('chunked uploads (resumable, any size)', () => {
+    const CHUNK = 2 * 1024 * 1024;
+    const sha = (b: Buffer) => createHash('sha256').update(b).digest('hex');
+    const uploads = () => `${base}/tasks/${task}/attachments/uploads`;
+    // 11 MB "video" (> the old 10 MB cap) with a valid MP4 signature → 6 chunks.
+    const video = Buffer.alloc(11 * 1024 * 1024 + 321);
+    for (let i = 0; i < video.length; i += 4096) video[i] = i % 251;
+    video.write('\0\0\0\x18ftypmp42', 0, 'latin1');
+    const chunk = (i: number) => video.subarray(i * CHUNK, (i + 1) * CHUNK);
+    let uploadId: string;
+
+    const put = (i: number, data = chunk(i), hash = sha(data)) =>
+      api()
+        .put(`${uploads()}/${uploadId}/chunks/${i}`)
+        .set('Content-Type', 'application/octet-stream')
+        .set('X-Chunk-Sha256', hash)
+        .send(data);
+
+    it('starts a session with 2 MB chunks', async () => {
+      const res = await api()
+        .post(uploads())
+        .send({
+          fileName: 'demo clip.mp4',
+          fileSize: video.length,
+          mimeType: 'video/mp4',
+        })
+        .expect(201);
+      expect(res.body).toMatchObject({
+        fileName: 'demo clip.mp4',
+        mimeType: 'video/mp4',
+        chunkSize: CHUNK,
+        totalChunks: 6,
+        receivedChunks: [],
+      });
+      uploadId = res.body.uploadId;
+    });
+
+    it('accepts chunks out of order and reports them for resume', async () => {
+      await put(5).expect(200);
+      await put(0).expect(200);
+      await put(3).expect(200);
+      await api()
+        .get(`${uploads()}/${uploadId}`)
+        .expect(200)
+        .expect(({ body }) =>
+          expect(body.receivedChunks).toEqual(
+            [0, 3, 5].map((index) => ({
+              index,
+              sha256: sha(chunk(index)),
+            })),
+          ),
+        );
+    });
+
+    it('rejects bad chunks (checksum, size, index, missing header)', async () => {
+      await put(1, chunk(1), sha(chunk(2)))
+        .expect(400)
+        .expect(({ body }) =>
+          expect(body.message).toMatch(/Checksum mismatch/),
+        );
+      await put(1, chunk(1).subarray(1)).expect(400);
+      await put(6, chunk(5)).expect(400);
+      await api()
+        .put(`${uploads()}/${uploadId}/chunks/1`)
+        .set('Content-Type', 'application/octet-stream')
+        .send(chunk(1))
+        .expect(400);
+      await anonymous().get(`${uploads()}/${uploadId}`).expect(401);
+    });
+
+    it('refuses to complete while chunks are missing', async () => {
+      await api()
+        .post(`${uploads()}/${uploadId}/complete`)
+        .send({ sha256: sha(video) })
+        .expect(409)
+        .expect(({ body }) => expect(body.missingChunks).toEqual([1, 2, 4]));
+    });
+
+    it('resumes, then verifies the whole-file checksum on complete', async () => {
+      const { body } = await api().get(`${uploads()}/${uploadId}`).expect(200);
+      const have = new Set(
+        body.receivedChunks.map((c: { index: number }) => c.index),
+      );
+      for (let i = 0; i < 6; i++) if (!have.has(i)) await put(i).expect(200);
+
+      await api()
+        .post(`${uploads()}/${uploadId}/complete`)
+        .send({ sha256: sha(Buffer.from('other')) })
+        .expect(400)
+        .expect(({ body: b }) =>
+          expect(b.message).toMatch(/File checksum mismatch/),
+        );
+
+      const res = await api()
+        .post(`${uploads()}/${uploadId}/complete`)
+        .send({ sha256: sha(video) })
+        .expect(201);
+      expect(res.body).toMatchObject({
+        fileName: 'demo clip.mp4',
+        mimeType: 'video/mp4',
+        fileSize: video.length, // > 10 MB: needs the BIGINT / relaxed CHECK migration
+        uploadedBy: owner,
+      });
+      const stored = readFileSync(localPathFor(res.body.fileUrl)!);
+      expect(sha(stored)).toBe(sha(video));
+      await api().get(`${uploads()}/${uploadId}`).expect(404);
+
+      // Range requests for video seeking.
+      await api()
+        .get(
+          `${base}/tasks/${task}/attachments/${res.body.id}/download?inline=true`,
+        )
+        .set('Range', 'bytes=4-11')
+        .buffer(true)
+        .parse((r, cb) => {
+          const chunks: Buffer[] = [];
+          r.on('data', (c: Buffer) => chunks.push(c));
+          r.on('end', () => cb(null, Buffer.concat(chunks)));
+        })
+        .expect(206)
+        .expect('Content-Range', `bytes 4-11/${video.length}`)
+        .expect('Content-Disposition', /^inline;/)
+        .expect(({ body: b }) =>
+          expect(Buffer.compare(b as Buffer, video.subarray(4, 12))).toBe(0),
+        );
+      await api()
+        .get(`${base}/tasks/${task}/attachments/${res.body.id}/download`)
+        .set('Range', `bytes=${video.length}-`)
+        .expect(416);
+    });
+
+    it('rejects disallowed types and spoofed first chunks; can abort', async () => {
+      await api()
+        .post(uploads())
+        .send({ fileName: 'run.exe', fileSize: 10 })
+        .expect(400);
+      const res = await api()
+        .post(uploads())
+        .send({ fileName: 'fake.mp4', fileSize: 10 })
+        .expect(201);
+      uploadId = res.body.uploadId;
+      await put(0, Buffer.from('not a mp4!'))
+        .expect(400)
+        .expect(({ body }) => expect(body.message).toMatch(/does not match/));
+      await api().delete(`${uploads()}/${uploadId}`).expect(204);
+      await api().get(`${uploads()}/${uploadId}`).expect(404);
+    });
+  });
+
   describe('ON DELETE rules', () => {
     it('blocks deleting a project owner (RESTRICT)', async () => {
       await api()
@@ -732,8 +1008,16 @@ describe('Task Management (e2e)', () => {
     });
 
     it('cascades a task delete to sub-tasks, comments and attachments', async () => {
+      const taskDir = join(
+        uploadRoot(),
+        'task-management',
+        'tasks',
+        String(task),
+      );
+      expect(existsSync(taskDir)).toBe(true);
       await api().delete(`${base}/tasks/${task}`).expect(204);
       await api().get(`${base}/tasks/${subtask}`).expect(404);
+      expect(existsSync(taskDir)).toBe(false); // uploaded files removed too
       await api().get(`${base}/tasks/${task}/comments`).expect(404);
     });
 

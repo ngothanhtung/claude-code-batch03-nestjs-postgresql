@@ -13,6 +13,7 @@ import {
   Repository,
 } from 'typeorm';
 import { TaskStatus } from '../../database/enums';
+import { removeTaskUploads } from '../attachments/attachment-storage';
 import { getPgError, PgErrorCode } from '../common/pg-error';
 import { LabelsService } from '../labels/labels.service';
 import { ProjectMembersService } from '../project-members/project-members.service';
@@ -274,10 +275,22 @@ export class TasksService {
 
   /** Sub-tasks, comments, attachments and task_labels are removed by CASCADE. */
   async remove(id: number): Promise<void> {
+    // Sub-tasks are deleted by ON DELETE CASCADE; collect their ids first so
+    // their uploaded attachment files can be removed from disk too.
+    const rows: { id: number }[] = await this.tasksRepository.query(
+      `WITH RECURSIVE tree AS (
+         SELECT id FROM tasks WHERE id = $1
+         UNION ALL
+         SELECT t.id FROM tasks t JOIN tree ON t.parent_id = tree.id
+       )
+       SELECT id FROM tree`,
+      [id],
+    );
     const result = await this.tasksRepository.delete({ id });
     if (!result.affected) {
       throw new NotFoundException(`Task #${id} not found`);
     }
+    await removeTaskUploads(rows.map((r) => r.id));
   }
 
   private async ensureAssignable(

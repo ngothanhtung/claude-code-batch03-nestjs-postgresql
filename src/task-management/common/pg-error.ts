@@ -4,6 +4,7 @@ export const PgErrorCode = {
   UNIQUE_VIOLATION: '23505',
   FOREIGN_KEY_VIOLATION: '23503',
   CHECK_VIOLATION: '23514',
+  NUMERIC_VALUE_OUT_OF_RANGE: '22003',
 } as const;
 
 export interface PgErrorInfo {

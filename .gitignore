@@ -5,3 +5,6 @@
 *.log
 .DS_Store
 .idea
+
+# Uploaded files (task attachments)
+/public/uploads

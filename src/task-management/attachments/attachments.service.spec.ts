@@ -1,4 +1,7 @@
-import { BadRequestException } from '@nestjs/common';
+import {
+  BadRequestException,
+  InternalServerErrorException,
+} from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import {
@@ -63,13 +66,47 @@ describe('AttachmentsService', () => {
     );
   });
 
-  it('maps chk_attachments_file_size to 400', async () => {
-    repo.save.mockRejectedValue(
+  it('reports an outdated schema when the DB rejects a valid size', async () => {
+    // Old 10 MB CHECK still in place…
+    repo.save.mockRejectedValueOnce(
       pgError(PgErrorCode.CHECK_VIOLATION, 'chk_attachments_file_size'),
     );
-    await expect(service.create(1, dto)).rejects.toThrow(
-      'fileSize must be between 1 B and 10 MB',
+    await expect(service.create(1, dto)).rejects.toThrow(/migration:run/);
+    // …or file_size still INTEGER (> 2 GB).
+    repo.save.mockRejectedValueOnce(
+      pgError(PgErrorCode.NUMERIC_VALUE_OUT_OF_RANGE),
     );
+    await expect(service.create(1, dto)).rejects.toThrow(/migration:run/);
+  });
+
+  describe('assertSupportsSize', () => {
+    const GB3 = 3_139_135_479;
+
+    it('skips the DB check for files up to 10 MB', async () => {
+      await service.assertSupportsSize(10 * 1024 * 1024);
+      expect(repo.query).not.toHaveBeenCalled();
+    });
+
+    it('rejects large files while the migration is pending', async () => {
+      repo.query.mockResolvedValue([
+        {
+          data_type: 'integer',
+          check: 'CHECK (((file_size > 0) AND (file_size <= 10485760)))',
+        },
+      ]);
+      await expect(service.assertSupportsSize(GB3)).rejects.toThrow(
+        InternalServerErrorException,
+      );
+    });
+
+    it('accepts large files once migrated, and caches the result', async () => {
+      repo.query.mockResolvedValue([
+        { data_type: 'bigint', check: 'CHECK ((file_size > 0))' },
+      ]);
+      await service.assertSupportsSize(GB3);
+      await service.assertSupportsSize(GB3);
+      expect(repo.query).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('throws 404 when deleting from a missing task', async () => {

@@ -5,6 +5,7 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { FindOptionsWhere, Repository } from 'typeorm';
+import { removeTaskUploads } from '../attachments/attachment-storage';
 import { getPgError, PgErrorCode } from '../common/pg-error';
 import { UsersService } from '../users/users.service';
 import { CreateProjectDto } from './dto/create-project.dto';
@@ -86,10 +87,17 @@ export class ProjectsService {
   }
 
   async remove(id: number): Promise<void> {
+    // Tasks are deleted by ON DELETE CASCADE; collect their ids first so their
+    // uploaded attachment files can be removed from disk too.
+    const rows: { id: number }[] = await this.projectsRepository.query(
+      'SELECT id FROM tasks WHERE project_id = $1',
+      [id],
+    );
     const result = await this.projectsRepository.delete({ id });
     if (!result.affected) {
       throw new NotFoundException(`Project #${id} not found`);
     }
+    await removeTaskUploads(rows.map((r) => r.id));
   }
 
   private ensureValidDateRange(

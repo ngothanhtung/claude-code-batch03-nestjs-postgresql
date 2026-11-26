@@ -11,15 +11,21 @@ import {
 import { Task } from '../../tasks/entities/task.entity';
 import { User } from '../../users/entities/user.entity';
 
-/** 10 MB — mirrors chk_attachments_file_size. */
+/**
+ * 10 MB cap for single-request uploads (multipart `/upload`, URL registration).
+ * Chunked uploads (`/uploads`) have no size limit.
+ */
 export const MAX_ATTACHMENT_SIZE = 10485760;
+
+/** BIGINT comes back from pg as a string; sizes stay far below 2^53. */
+const bigintToNumber = {
+  to: (value: number) => value,
+  from: (value: string | null) => (value == null ? value : Number(value)),
+};
 
 @Entity({ name: 'attachments' })
 @Index('idx_attachments_task', ['taskId'])
-@Check(
-  'chk_attachments_file_size',
-  `file_size > 0 AND file_size <= ${MAX_ATTACHMENT_SIZE}`,
-)
+@Check('chk_attachments_file_size', `file_size > 0`)
 export class Attachment {
   @PrimaryGeneratedColumn('increment', {
     type: 'integer',
@@ -56,7 +62,7 @@ export class Attachment {
   @Column({ name: 'mime_type', type: 'varchar', length: 100 })
   mimeType: string;
 
-  @Column({ name: 'file_size', type: 'integer' })
+  @Column({ name: 'file_size', type: 'bigint', transformer: bigintToNumber })
   fileSize: number;
 
   @CreateDateColumn({ name: 'created_at', type: 'timestamptz' })

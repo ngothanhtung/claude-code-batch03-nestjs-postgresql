@@ -5,6 +5,7 @@ import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { AuthModule } from './auth/auth.module';
 import databaseConfig from './config/database.config';
+import { PendingMigrationsCheck } from './database/pending-migrations.check';
 import { TaskManagementModule } from './task-management/task-management.module';
 
 @Module({
@@ -21,6 +22,6 @@ import { TaskManagementModule } from './task-management/task-management.module';
     AuthModule,
   ],
   controllers: [AppController],
-  providers: [AppService],
+  providers: [AppService, PendingMigrationsCheck],
 })
 export class AppModule {}
