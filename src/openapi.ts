@@ -75,6 +75,10 @@ export function buildOpenApiDocument(app: INestApplication): OpenAPIObject {
     )
     .addTag('Comments', 'Bình luận trên task.')
     .addTag(
+      'Queue jobs',
+      'Đưa tác vụ nặng vào queue (BullMQ + Redis), xử lý lần lượt từng job và ghi log vào `queue_logs`.',
+    )
+    .addTag(
       'Attachments',
       'Metadata của tệp đính kèm trên task (tệp được lưu ở dịch vụ bên ngoài).',
     )

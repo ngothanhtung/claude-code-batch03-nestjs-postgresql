@@ -8,6 +8,7 @@ import { databaseConfig } from '../../src/config/database.config';
 import { RoleName } from '../../src/database/enums';
 
 const TABLES = [
+  'queue_logs',
   'attachments',
   'comments',
   'task_labels',
